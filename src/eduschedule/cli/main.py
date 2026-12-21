@@ -14,7 +14,7 @@ from eduschedule.adapters.sql.repositories.employees import EmployeeRepo
 from eduschedule.adapters.sql.models.employee import Employee
 from eduschedule.adapters.sql.repositories.unavailabilities import UnavailabilityRepo
 from eduschedule.adapters.sql.repositories.schedules import ScheduleRepo
-from eduschedule.domain.scheduler import SOLVERS, SchedulingError, coverage_slots, plan_schedule, week_key
+from eduschedule.domain.scheduler import SOLVERS, SchedulingError, coverage_slots, plan_schedule, subtract_intervals, week_key
 from eduschedule import export as exporters
 
 app = typer.Typer(help="EduSchedule CLI")
@@ -211,10 +211,11 @@ def generate(
     with session_scope() as s:
         schedRepo = ScheduleRepo(s)
         if replace:
-            removed = schedRepo.deleteBetween(windowStart, windowEnd)
+            # Only clear shifts that touch the hours being scheduled, so shifts on
+            # other days or outside opening hours are kept.
+            removed = schedRepo.deleteOverlapping(_mergeSlots(slots))
             if removed:
-                typer.echo(f"Removed {removed} saved shift(s) in the window.")
-            s.flush()
+                typer.echo(f"Removed {removed} saved shift(s) in the opening hours being scheduled.")
 
         employees = EmployeeRepo(s).listWithDetails()
         if role:
@@ -223,9 +224,12 @@ def generate(
             _fail("No active employees to schedule" + (f" with role '{role}'." if role else "."))
 
         saved = schedRepo.between(windowStart, windowEnd)
-        open_slots = [sl for sl in slots if not any(sh.startUTC < sl.end and sh.endUTC > sl.start for sh in saved)]
-        if len(open_slots) < len(slots):
-            typer.echo(f"{len(slots) - len(open_slots)} slot(s) already have a saved shift and were skipped. Use --replace to redo them.")
+        # Plan only the time no saved shift already covers, including the
+        # uncovered part of a slot that a saved shift covers only partly.
+        open_slots = subtract_intervals(slots, [(sh.startUTC, sh.endUTC) for sh in saved])
+        coveredHours = (sum(sl.seconds for sl in slots) - sum(sl.seconds for sl in open_slots)) / 3600
+        if coveredHours:
+            typer.echo(f"{coveredHours:g} hour(s) already have a saved shift and were skipped. Use --replace to redo them.")
         if not open_slots:
             typer.echo("Nothing left to schedule.")
             return
@@ -287,6 +291,16 @@ def exportShifts(
     else:
         output.write_bytes(exporters.to_ics(shifts, byId).encode("utf-8"))
     typer.echo(f"Wrote {len(shifts)} shift(s) to {output}")
+
+
+def _mergeSlots(slots) -> list[tuple[datetime, datetime]]:
+    windows: list[tuple[datetime, datetime]] = []
+    for sl in slots:
+        if windows and windows[-1][1] == sl.start:
+            windows[-1] = (windows[-1][0], sl.end)
+        else:
+            windows.append((sl.start, sl.end))
+    return windows
 
 
 def _printShifts(shifts, employeesById, timeZone: str, *, title: str) -> None:

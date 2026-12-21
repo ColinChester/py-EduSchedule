@@ -228,7 +228,8 @@ class _Problem:
         for idx, emp in enumerate(employees):
             used: dict[WeekKey, int] = defaultdict(int)
             for sch in emp.schedules:
-                used[week_key(sch.startUTC, week_tz)] += int((sch.endUTC - sch.startUTC).total_seconds())
+                for wk, secs in _seconds_per_week(sch.startUTC, sch.endUTC, week_tz).items():
+                    used[wk] += secs
             for wk in weeks:
                 capacity[(idx, wk)] = max(0, emp.maxHours * 3600 - used[wk])
             existing.append(sum(used[wk] for wk in weeks))
@@ -308,7 +309,9 @@ def _solve_cpsat(p: _Problem, time_limit_seconds: float) -> list[int]:
 
     model = cp_model.CpModel()
     n_slots = len(p.slots)
-    minutes = [max(1, s.seconds // 60) for s in p.slots]
+    # Whole minutes keep the model small. Round each slot up and the remaining
+    # capacity down, so rounding can never let someone go over their limit.
+    minutes = [max(1, -(-s.seconds // 60)) for s in p.slots]
 
     x: dict[tuple[int, int], cp_model.IntVar] = {}
     for s, free in enumerate(p.candidates):
@@ -386,6 +389,46 @@ def _solve_cpsat(p: _Problem, time_limit_seconds: float) -> list[int]:
 
 def _is_timezone_aware(dt: datetime) -> bool:
     return dt.tzinfo is not None and dt.tzinfo.utcoffset(dt) is not None
+
+
+def _seconds_per_week(start: datetime, end: datetime, tz: str) -> dict[WeekKey, int]:
+    """Split ``[start, end)`` at local ISO-week boundaries (Monday 00:00 in ``tz``)."""
+
+    zone = ZoneInfo(tz)
+    out: dict[WeekKey, int] = defaultdict(int)
+    current = start
+    while current < end:
+        local = current.astimezone(zone)
+        monday = (local - timedelta(days=local.weekday())).date()
+        next_week = datetime.combine(monday + timedelta(days=7), time(0), tzinfo=zone).astimezone(timezone.utc)
+        piece_end = min(end, next_week)
+        out[week_key(current, tz)] += int((piece_end - current).total_seconds())
+        current = piece_end
+    return out
+
+
+def subtract_intervals(slots: Sequence[Slot], taken: Iterable[tuple[datetime, datetime]]) -> list[Slot]:
+    """The parts of ``slots`` not covered by any ``taken`` interval."""
+
+    taken = sorted(taken, key=lambda iv: iv[0])
+    result: list[Slot] = []
+    for slot in slots:
+        pieces = [(slot.start, slot.end)]
+        for t_start, t_end in taken:
+            if t_start >= slot.end:
+                break
+            nxt = []
+            for p_start, p_end in pieces:
+                if t_end <= p_start or t_start >= p_end:
+                    nxt.append((p_start, p_end))
+                    continue
+                if p_start < t_start:
+                    nxt.append((p_start, t_start))
+                if t_end < p_end:
+                    nxt.append((t_end, p_end))
+            pieces = nxt
+        result.extend(Slot(a, b) for a, b in pieces if b > a)
+    return result
 
 
 def _busy_intervals(emp: Employee) -> list[tuple[datetime, datetime]]:

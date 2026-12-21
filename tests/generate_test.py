@@ -17,6 +17,7 @@ from eduschedule.domain.scheduler import (
     coverage_slots,
     cpsat_available,
     plan_schedule,
+    subtract_intervals,
 )
 from eduschedule.export import to_csv, to_ics
 
@@ -77,6 +78,31 @@ def test_week_boundaries_follow_the_local_time_zone():
         plan_schedule(slots, [_emp(1, maxHours=1)], solver="greedy", week_tz="America/New_York")
     plan = plan_schedule(slots, [_emp(1, maxHours=1)], solver="greedy", week_tz="UTC")
     assert len(plan) == 2
+
+
+@pytest.mark.parametrize("solver", ["greedy", pytest.param("cpsat", marks=needs_cpsat)])
+def test_saved_shift_crossing_midnight_sunday_counts_in_both_weeks(solver):
+    # Sunday 23:00 to Monday 01:00 UTC: one hour in each ISO week.
+    saved = Schedule(id=1, employeeId=1, startUTC=_utc(2026, 1, 11, 23), endUTC=_utc(2026, 1, 12, 1))
+    monday = build_slots(_utc(2026, 1, 12, 9), _utc(2026, 1, 12, 11))
+    with pytest.raises(SchedulingError):
+        plan_schedule(monday, [_emp(1, maxHours=2, schedules=[saved])], solver=solver)
+    plan = plan_schedule(monday[:1], [_emp(1, maxHours=2, schedules=[saved])], solver=solver)
+    assert len(plan) == 1
+
+
+@needs_cpsat
+def test_cpsat_rounds_partial_minutes_against_the_limit():
+    # Two slots of 30m30s use 61 minutes, more than a 1-hour limit.
+    slots = build_slots(_utc(2026, 1, 12, 9), _utc(2026, 1, 12, 10, 1), timedelta(minutes=30, seconds=30))
+    with pytest.raises(SchedulingError):
+        plan_schedule(slots, [_emp(1, maxHours=1)], solver="cpsat")
+
+
+def test_subtract_intervals_keeps_uncovered_parts_of_a_slot():
+    slots = [Slot(_utc(2026, 1, 12, 9), _utc(2026, 1, 12, 11))]
+    left = subtract_intervals(slots, [(_utc(2026, 1, 12, 9, 30), _utc(2026, 1, 12, 10))])
+    assert left == [Slot(_utc(2026, 1, 12, 9), _utc(2026, 1, 12, 9, 30)), Slot(_utc(2026, 1, 12, 10), _utc(2026, 1, 12, 11))]
 
 
 # --- the CP-SAT solver ---------------------------------------------------- #
@@ -217,6 +243,42 @@ def test_cli_generate_view_and_export(cliEnv, tmp_path):
     redo = runner.invoke(app, ["generate", *window, "--role", role, "--replace"], env=cliEnv)
     assert redo.exit_code == 0, redo.output
     assert "Removed" in redo.output
+
+
+def test_cli_replace_keeps_shifts_outside_the_hours_being_scheduled(cliEnv):
+    runner = CliRunner()
+    role = f"lab-{uuid4().hex[:6]}"
+    res = runner.invoke(
+        app, ["add-employee", "--name", "Lee", "--email", f"lee-{role}@example.com", "--role", role, "--max-hours", "40"],
+        env=cliEnv,
+    )
+    assert res.exit_code == 0, res.output
+    # Saturday shift, then a weekday run over two weeks with --replace.
+    sat = ["--start", "2031-03-08", "--end", "2031-03-08", "--days", "sat", "--open", "10:00", "--close", "12:00", "-z", "UTC"]
+    assert runner.invoke(app, ["generate", *sat, "--role", role], env=cliEnv).exit_code == 0
+    weekdays = ["--start", "2031-03-03", "--end", "2031-03-14", "--open", "10:00", "--close", "11:00", "-z", "UTC"]
+    res = runner.invoke(app, ["generate", *weekdays, "--role", role, "--replace"], env=cliEnv)
+    assert res.exit_code == 0, res.output
+    view = runner.invoke(app, ["view", "--start", "2031-03-08", "--end", "2031-03-08", "-z", "UTC"], env=cliEnv)
+    assert "Sat 2031-03-08" in view.output
+
+
+def test_cli_generate_fills_the_uncovered_part_of_a_slot(cliEnv, tmp_path):
+    runner = CliRunner()
+    role = f"gap-{uuid4().hex[:6]}"
+    res = runner.invoke(
+        app, ["add-employee", "--name", "Mo", "--email", f"mo-{role}@example.com", "--role", role, "--max-hours", "40"],
+        env=cliEnv,
+    )
+    assert res.exit_code == 0, res.output
+    base = ["--start", "2032-03-01", "--end", "2032-03-01", "-z", "UTC", "--role", role, "--close", "11:00"]
+    assert runner.invoke(app, ["generate", *base, "--open", "09:30"], env=cliEnv).exit_code == 0
+    res = runner.invoke(app, ["generate", *base, "--open", "09:00"], env=cliEnv)
+    assert res.exit_code == 0, res.output
+    out = tmp_path / "day.csv"
+    runner.invoke(app, ["export", "--start", "2032-03-01", "--end", "2032-03-01", "-z", "UTC", "-o", str(out)], env=cliEnv)
+    hours = sum(float(r.rsplit(",", 1)[1]) for r in out.read_text().splitlines()[1:])
+    assert hours == 2  # 09:00-09:30 added to the saved 09:30-11:00
 
 
 def test_cli_generate_explains_bad_input(cliEnv):

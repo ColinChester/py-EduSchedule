@@ -38,13 +38,20 @@ class ScheduleRepo:
         stmt = stmt.order_by(ormSchedule.start_utc, ormSchedule.employee_id)
         return [toDomainSchedule(i) for i in self.s.scalars(stmt)]
 
-    def deleteBetween(self, start: datetime, end: datetime) -> int:
-        """Delete saved shifts that overlap ``[start, end)``. Returns how many were removed."""
-        rows = self.s.scalars(select(ormSchedule).where(and_(ormSchedule.start_utc < end, ormSchedule.end_utc > start))).all()
-        for row in rows:
-            self.s.delete(row)
+    def deleteOverlapping(self, windows: list[tuple[datetime, datetime]]) -> int:
+        """Delete saved shifts that overlap any of ``windows``. Returns how many were removed."""
+        removed = 0
+        seen: set[int] = set()
+        for start, end in windows:
+            rows = self.s.scalars(select(ormSchedule).where(and_(ormSchedule.start_utc < end, ormSchedule.end_utc > start))).all()
+            for row in rows:
+                if row.id in seen:
+                    continue
+                seen.add(row.id)
+                self.s.delete(row)
+                removed += 1
         self.s.flush()
-        return len(rows)
+        return removed
 
     def conflicts(self, employeeId: int, startTime: datetime, endTime: datetime) -> bool:
         stmt = select(ormSchedule).where(and_(ormSchedule.employee_id == employeeId, ormSchedule.start_utc < endTime, ormSchedule.end_utc > startTime)).limit(1)
