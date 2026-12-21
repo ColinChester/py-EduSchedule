@@ -208,3 +208,7 @@ __marimo__/
 
 # venv for dependencies
 .venv/
+# Local databases, editor and OS files
+*.db
+.DS_Store
+.idea/
